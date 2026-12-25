@@ -8,7 +8,7 @@ import pika
 import pika.exceptions
 import psycopg
 
-from db import DATABASE_URL, init_db
+from db import DATABASE_URL, ENDPOINT_CACHE_TTL, get_sync_redis, init_db
 
 RABBITMQ_URL = os.environ.get(
     "RABBITMQ_URL",
@@ -69,23 +69,55 @@ def deliver_webhook(target_url: str, raw_body: bytes, headers: dict) -> tuple[bo
         return False, str(exc)
 
 
-def process_message(db_conn, dlq_ch, event_id: int) -> None:
+def get_endpoint_target_url(db_conn, r, endpoint_id: int) -> str | None:
+    key = f"endpoint:{endpoint_id}"
+    if r is not None:
+        try:
+            cached = r.get(key)
+            if cached:
+                return json.loads(cached)["target_url"]
+        except Exception:
+            pass
+
+    row = db_conn.execute(
+        "SELECT target_url, secret FROM endpoints WHERE id = %s",
+        (endpoint_id,),
+    ).fetchone()
+    if row is None:
+        return None
+
+    target_url, secret = row
+    if r is not None:
+        try:
+            r.set(
+                key,
+                json.dumps({"target_url": target_url, "secret": secret}),
+                ex=ENDPOINT_CACHE_TTL,
+            )
+        except Exception:
+            pass
+    return target_url
+
+
+def process_message(db_conn, dlq_ch, event_id: int, r=None) -> None:
     with db_conn.transaction():
         row = db_conn.execute(
             """
-            SELECT e.raw_body, e.headers, e.status, e.attempts, ep.target_url
-            FROM events e
-            JOIN endpoints ep ON ep.id = e.endpoint_id
-            WHERE e.id = %s
-            FOR UPDATE OF e
+            SELECT endpoint_id, raw_body, headers, status, attempts
+            FROM events
+            WHERE id = %s
+            FOR UPDATE
             """,
             (event_id,),
         ).fetchone()
 
-        if row is None or row[2] != "queued":
+        if row is None or row[3] != "queued":
             return
 
-        raw_body, headers, _, attempts, target_url = row
+        endpoint_id, raw_body, headers, _, attempts = row
+        target_url = get_endpoint_target_url(db_conn, r, endpoint_id)
+        if target_url is None:
+            return
         ok, error_msg = deliver_webhook(target_url, raw_body, headers)
         new_attempts = attempts + 1
 
@@ -144,6 +176,7 @@ def run() -> None:
     rmq_conn = None
     consume_ch = None
     dlq_ch = None
+    redis_client = get_sync_redis()
 
     while True:
         try:
@@ -173,7 +206,7 @@ def run() -> None:
                 if method is None:
                     continue
                 payload = json.loads(body.decode("utf-8"))
-                process_message(db_conn, dlq_ch, int(payload["event_id"]))
+                process_message(db_conn, dlq_ch, int(payload["event_id"]), redis_client)
                 consume_ch.basic_ack(delivery_tag=method.delivery_tag)
 
         except (pika.exceptions.AMQPError, OSError) as exc:

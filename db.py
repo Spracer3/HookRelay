@@ -1,10 +1,15 @@
 import os
 import psycopg
+import redis
+import redis.asyncio
 
 DATABASE_URL = os.environ.get(
     "DATABASE_URL",
     "postgresql://hookrelay:hookrelay@postgres:5432/hookrelay",
 )
+REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
+REDIS_TIMEOUT = 0.5
+ENDPOINT_CACHE_TTL = 60
 SEED_TARGET_URL = os.environ.get("SEED_TARGET_URL", "http://mock:9000/hook")
 SEED_SECRET = os.environ.get("SEED_SECRET", "whsec_test")
 
@@ -37,6 +42,24 @@ CREATE INDEX IF NOT EXISTS idx_events_pending_due
 """
 
 
+def get_sync_redis() -> redis.Redis:
+    return redis.Redis.from_url(
+        REDIS_URL,
+        socket_connect_timeout=REDIS_TIMEOUT,
+        socket_timeout=REDIS_TIMEOUT,
+        decode_responses=True,
+    )
+
+
+def get_async_redis() -> redis.asyncio.Redis:
+    return redis.asyncio.Redis.from_url(
+        REDIS_URL,
+        socket_connect_timeout=REDIS_TIMEOUT,
+        socket_timeout=REDIS_TIMEOUT,
+        decode_responses=True,
+    )
+
+
 def init_db() -> None:
     """Create schema if missing and seed endpoint id 1."""
     with psycopg.connect(DATABASE_URL) as conn:
@@ -59,3 +82,9 @@ def init_db() -> None:
                 )
                 """
             )
+    try:
+        r = get_sync_redis()
+        r.delete("endpoint:1")
+        r.close()
+    except Exception:
+        pass

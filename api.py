@@ -5,6 +5,7 @@ import hmac
 import html
 import json
 import os
+import time
 from typing import Literal
 import urllib.error
 import urllib.parse
@@ -14,10 +15,24 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 import psycopg
 
-from db import DATABASE_URL, init_db
+from db import DATABASE_URL, ENDPOINT_CACHE_TTL, get_async_redis, init_db
 from send import build_signed_event
 
 MOCK_URL = os.environ.get("MOCK_URL", "http://mock:9000").rstrip("/")
+API_SELF_URL = os.environ.get("API_SELF_URL", "http://127.0.0.1:8000").rstrip("/")
+RATE_LIMIT = int(os.environ.get("RATE_LIMIT", "20"))
+RATE_WINDOW = int(os.environ.get("RATE_WINDOW", "10"))
+
+RATE_LIMIT_LUA = """
+local current = redis.call("INCR", KEYS[1])
+if current == 1 then
+    redis.call("EXPIRE", KEYS[1], ARGV[1])
+end
+local ttl = redis.call("TTL", KEYS[1])
+return {current, ttl}
+"""
+
+redis_client = None
 
 CSS = (
     "body{font-family:system-ui,sans-serif;max-width:960px;margin:24px auto;padding:0 16px;color:#111}"
@@ -72,11 +87,64 @@ def call_mock(path: str, method: str = "GET") -> tuple[dict | None, str | None]:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    global redis_client
     init_db()
-    yield
+    redis_client = get_async_redis()
+    try:
+        yield
+    finally:
+        if redis_client is not None:
+            await redis_client.aclose()
 
 
 app = FastAPI(title="HookRelay", lifespan=lifespan)
+
+
+async def get_endpoint_config(conn, endpoint_id: int) -> tuple[str, str] | None:
+    key = f"endpoint:{endpoint_id}"
+    if redis_client is not None:
+        try:
+            cached = await redis_client.get(key)
+            if cached:
+                data = json.loads(cached)
+                return data["target_url"], data["secret"]
+        except Exception:
+            pass
+
+    row = await (
+        await conn.execute(
+            "SELECT target_url, secret FROM endpoints WHERE id = %s",
+            (endpoint_id,),
+        )
+    ).fetchone()
+    if row is None:
+        return None
+
+    target_url, secret = row
+    if redis_client is not None:
+        try:
+            await redis_client.set(
+                key,
+                json.dumps({"target_url": target_url, "secret": secret}),
+                ex=ENDPOINT_CACHE_TTL,
+            )
+        except Exception:
+            pass
+    return target_url, secret
+
+
+async def check_rate_limit(endpoint_id: int) -> int | None:
+    if redis_client is None or RATE_WINDOW <= 0:
+        return None
+    window_id = int(time.time()) // RATE_WINDOW
+    key = f"ratelimit:{endpoint_id}:{window_id}"
+    try:
+        current, ttl = await redis_client.eval(RATE_LIMIT_LUA, 1, key, RATE_WINDOW)
+        if int(current) > RATE_LIMIT:
+            return max(1, int(ttl) if ttl and int(ttl) > 0 else RATE_WINDOW)
+    except Exception:
+        pass
+    return None
 
 
 @app.post("/webhooks/{endpoint_id}")
@@ -86,16 +154,11 @@ async def receive_webhook(endpoint_id: int, request: Request):
     provider_event_id = request.headers.get("x-razorpay-event-id", "")
 
     async with await psycopg.AsyncConnection.connect(DATABASE_URL) as conn:
-        row = await (
-            await conn.execute(
-                "SELECT secret FROM endpoints WHERE id = %s",
-                (endpoint_id,),
-            )
-        ).fetchone()
-        if row is None:
+        cfg = await get_endpoint_config(conn, endpoint_id)
+        if cfg is None:
             raise HTTPException(status_code=404, detail="Endpoint not found")
 
-        secret = row[0]
+        _, secret = cfg
         expected = hmac.new(
             secret.encode("utf-8"),
             raw_body,
@@ -103,6 +166,14 @@ async def receive_webhook(endpoint_id: int, request: Request):
         ).hexdigest()
         if not signature or not hmac.compare_digest(expected, signature):
             raise HTTPException(status_code=401, detail="Invalid signature")
+
+        retry_after = await check_rate_limit(endpoint_id)
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded",
+                headers={"Retry-After": str(retry_after)},
+            )
 
         if not provider_event_id:
             raise HTTPException(status_code=400, detail="Missing x-razorpay-event-id")
@@ -373,29 +444,28 @@ async def simulator_set_mode(new_mode: Literal["up", "down", "slow"]):
     return RedirectResponse(url=f"/simulator?{q}", status_code=303)
 
 
+def send_signed_webhook_http(body: bytes, headers: dict[str, str]) -> int:
+    req = urllib.request.Request(
+        f"{API_SELF_URL}/webhooks/1",
+        data=body,
+        method="POST",
+        headers=headers,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+
+
 @app.post("/simulator/send")
 async def simulator_send():
-    async with await psycopg.AsyncConnection.connect(DATABASE_URL) as conn:
-        row = await (
-            await conn.execute("SELECT secret FROM endpoints WHERE id = 1")
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Endpoint 1 not found")
+    event_id, raw_body, headers = build_signed_event()
+    try:
+        status_code = await asyncio.to_thread(send_signed_webhook_http, raw_body, headers)
+    except (urllib.error.URLError, OSError) as exc:
+        q = urllib.parse.urlencode({"error": f"Failed to send {event_id}: {exc}"})
+        return RedirectResponse(url=f"/simulator?{q}", status_code=303)
 
-        secret = row[0]
-        event_id, raw_body, headers = build_signed_event(secret=secret)
-        headers_json = json.dumps({k.lower(): v for k, v in headers.items()})
-        async with conn.transaction():
-            await conn.execute(
-                """
-                INSERT INTO events (
-                    endpoint_id, provider_event_id, raw_body, headers, status, next_attempt_at
-                )
-                VALUES (1, %s, %s, %s::jsonb, 'pending', NOW())
-                ON CONFLICT (endpoint_id, provider_event_id) DO NOTHING
-                """,
-                (event_id, raw_body, headers_json),
-            )
-
-    q = urllib.parse.urlencode({"msg": f"Sent {event_id}"})
+    q = urllib.parse.urlencode({"msg": f"Sent {event_id} (HTTP {status_code})"})
     return RedirectResponse(url=f"/simulator?{q}", status_code=303)

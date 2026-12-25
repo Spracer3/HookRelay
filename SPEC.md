@@ -59,3 +59,11 @@
 4. `GET /api/events?status=&limit=` (default 50, max 100) and `GET /api/events/{id}` JSON endpoints.
 5. `GET /simulator` (plus `POST /simulator/mode/{up|down|slow}` and `POST /simulator/send`): shows mock mode via `GET /mode` on `mock` (or unreachable state), mode buttons, and signed test event sender reusing `send.py`.
 6. Nav links across pages and `MOCK_URL` added to `docker-compose.yml`.
+
+## Part 4 (Implemented)
+1. `POST /simulator/send` POSTs the signed event over HTTP to `api`'s own `/webhooks/1` without blocking the event loop and displays the HTTP status code on `/simulator`.
+2. `redis` added to `docker-compose.yml` with healthcheck; `api` and `worker` do not depend on `redis` to start.
+3. Endpoint config (`target_url`, `secret`) cached in Redis at `endpoint:{id}` (TTL 60s), used by `api` and `worker`, and deleted on startup endpoint upsert.
+4. Fixed-window atomic Redis rate limiting on `POST /webhooks/{id}` per endpoint, counted only after valid signature, using `RATE_LIMIT` (default 20) and `RATE_WINDOW` (default 10s); returns `429` with `Retry-After` when exceeded.
+5. Both endpoint cache and rate limiter fail open with short Redis timeouts when Redis is down.
+6. `.github/workflows/ci.yml` byte-compiles Python files and runs `docker compose build` on push and pull request.
