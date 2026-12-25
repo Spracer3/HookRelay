@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 from contextlib import asynccontextmanager
 import hashlib
 import hmac
@@ -15,11 +16,22 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 import psycopg
 
-from db import DATABASE_URL, ENDPOINT_CACHE_TTL, get_async_redis, init_db
+from db import (
+    DATABASE_READ_URL,
+    DATABASE_URL,
+    ENDPOINT_CACHE_TTL,
+    HOSTNAME,
+    get_async_redis,
+    incr_stat_async,
+    init_db,
+    log_activity_async,
+)
 from send import build_signed_event
 
 MOCK_URL = os.environ.get("MOCK_URL", "http://mock:9000").rstrip("/")
-API_SELF_URL = os.environ.get("API_SELF_URL", "http://127.0.0.1:8000").rstrip("/")
+SELF_URL = os.environ.get(
+    "SELF_URL", os.environ.get("API_SELF_URL", "http://localhost:8000")
+).rstrip("/")
 RATE_LIMIT = int(os.environ.get("RATE_LIMIT", "20"))
 RATE_WINDOW = int(os.environ.get("RATE_WINDOW", "10"))
 
@@ -35,15 +47,19 @@ return {current, ttl}
 redis_client = None
 
 CSS = (
-    "body{font-family:system-ui,sans-serif;max-width:960px;margin:24px auto;padding:0 16px;color:#111}"
-    "nav{margin-bottom:16px;padding-bottom:8px;border-bottom:1px solid #ddd}"
+    "body{font-family:system-ui,sans-serif;max-width:1080px;margin:20px auto;padding:0 16px;color:#111}"
+    "nav{margin-bottom:14px;padding-bottom:8px;border-bottom:1px solid #ddd}"
     "nav a{margin-right:12px;text-decoration:none;color:#0366d6}"
-    "table{width:100%;border-collapse:collapse;font-size:14px}"
-    "th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #eee}"
+    "table{width:100%;border-collapse:collapse;font-size:13px;margin-bottom:16px}"
+    "th,td{text-align:left;padding:5px 8px;border-bottom:1px solid #eee}"
     "pre{background:#f6f8fa;padding:10px;overflow-x:auto;font-size:13px}"
-    "button{padding:6px 12px;cursor:pointer;margin-right:6px}"
-    ".stats span{margin-right:16px;font-weight:600}"
-    ".err{color:#b00020}.msg{color:#0a662a}"
+    "button{padding:5px 10px;cursor:pointer;margin:2px 4px 2px 0}"
+    ".flow{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:10px 0}"
+    ".box{border:1px solid #ccc;border-radius:4px;padding:6px 10px;background:#f8f9fa;font-size:13px}"
+    ".grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}"
+    ".panel{border:1px solid #ddd;border-radius:4px;padding:10px;font-size:13px}"
+    ".red{background:#fdecea;color:#900}.amber{background:#fff8e1;color:#8a5300}"
+    ".err{color:#b00020;font-weight:600}.msg{color:#0a662a;font-weight:600}"
 )
 
 
@@ -88,7 +104,13 @@ def call_mock(path: str, method: str = "GET") -> tuple[dict | None, str | None]:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global redis_client
-    init_db()
+    while True:
+        try:
+            init_db()
+            break
+        except (psycopg.Error, OSError) as exc:
+            print(f"Waiting for Postgres: {exc}", flush=True)
+            await asyncio.sleep(2)
     redis_client = get_async_redis()
     try:
         yield
@@ -100,16 +122,90 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="HookRelay", lifespan=lifespan)
 
 
-async def get_endpoint_config(conn, endpoint_id: int) -> tuple[str, str] | None:
+@app.middleware("http")
+async def add_served_by_header(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Served-By"] = HOSTNAME
+    return response
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+async def fetch_read_query(query: str, params: tuple = (), fetch_one: bool = False):
+    if DATABASE_READ_URL != DATABASE_URL:
+        try:
+            async with await psycopg.AsyncConnection.connect(
+                DATABASE_READ_URL, connect_timeout=2
+            ) as conn:
+                cur = await conn.execute(query, params)
+                res = await cur.fetchone() if fetch_one else await cur.fetchall()
+                if not fetch_one or res is not None:
+                    return res, "replica"
+        except Exception:
+            pass
+
+    async with await psycopg.AsyncConnection.connect(
+        DATABASE_URL, connect_timeout=2
+    ) as conn:
+        cur = await conn.execute(query, params)
+        res = await cur.fetchone() if fetch_one else await cur.fetchall()
+        return res, "primary"
+
+
+async def read_dashboard_data():
+    counts = {"pending": 0, "queued": 0, "delivered": 0, "dead": 0}
+    urls = (
+        [(DATABASE_READ_URL, "replica"), (DATABASE_URL, "primary")]
+        if DATABASE_READ_URL != DATABASE_URL
+        else [(DATABASE_URL, "primary")]
+    )
+    last_exc = None
+    for url, source in urls:
+        try:
+            async with await psycopg.AsyncConnection.connect(
+                url, connect_timeout=2
+            ) as conn:
+                for status_val, cnt in await (
+                    await conn.execute(
+                        "SELECT status, COUNT(*) FROM events GROUP BY status"
+                    )
+                ).fetchall():
+                    if status_val in counts:
+                        counts[status_val] = cnt
+                rows = await (
+                    await conn.execute(
+                        """
+                        SELECT id, provider_event_id, raw_body, status, attempts, created_at
+                        FROM events
+                        ORDER BY id DESC
+                        LIMIT 50
+                        """
+                    )
+                ).fetchall()
+                return counts, rows, source
+        except Exception as exc:
+            last_exc = exc
+            counts = {"pending": 0, "queued": 0, "delivered": 0, "dead": 0}
+    raise last_exc
+
+
+async def get_endpoint_config(conn, endpoint_id: int) -> tuple[str, str, str] | None:
     key = f"endpoint:{endpoint_id}"
+    cache_status = "bypassed"
     if redis_client is not None:
         try:
             cached = await redis_client.get(key)
             if cached:
+                await incr_stat_async(redis_client, "cache_hit")
                 data = json.loads(cached)
-                return data["target_url"], data["secret"]
+                return data["target_url"], data["secret"], "hit"
+            await incr_stat_async(redis_client, "cache_miss")
+            cache_status = "miss"
         except Exception:
-            pass
+            cache_status = "bypassed"
 
     row = await (
         await conn.execute(
@@ -130,7 +226,7 @@ async def get_endpoint_config(conn, endpoint_id: int) -> tuple[str, str] | None:
             )
         except Exception:
             pass
-    return target_url, secret
+    return target_url, secret, cache_status
 
 
 async def check_rate_limit(endpoint_id: int) -> int | None:
@@ -158,17 +254,25 @@ async def receive_webhook(endpoint_id: int, request: Request):
         if cfg is None:
             raise HTTPException(status_code=404, detail="Endpoint not found")
 
-        _, secret = cfg
+        _, secret, cache_status = cfg
         expected = hmac.new(
             secret.encode("utf-8"),
             raw_body,
             hashlib.sha256,
         ).hexdigest()
         if not signature or not hmac.compare_digest(expected, signature):
+            await incr_stat_async(redis_client, "bad_signature")
+            await log_activity_async(
+                redis_client, "ok", f"Bad signature on endpoint {endpoint_id}"
+            )
             raise HTTPException(status_code=401, detail="Invalid signature")
 
         retry_after = await check_rate_limit(endpoint_id)
         if retry_after is not None:
+            await incr_stat_async(redis_client, "rate_limited")
+            await log_activity_async(
+                redis_client, "red", f"429 rate limited on endpoint {endpoint_id}"
+            )
             raise HTTPException(
                 status_code=429,
                 detail="Rate limit exceeded",
@@ -180,44 +284,150 @@ async def receive_webhook(endpoint_id: int, request: Request):
 
         headers_json = json.dumps(dict(request.headers))
         async with conn.transaction():
-            await conn.execute(
-                """
-                INSERT INTO events (
-                    endpoint_id, provider_event_id, raw_body, headers, status, next_attempt_at
+            inserted = await (
+                await conn.execute(
+                    """
+                    INSERT INTO events (
+                        endpoint_id, provider_event_id, raw_body, headers, status, next_attempt_at
+                    )
+                    VALUES (%s, %s, %s, %s::jsonb, 'pending', NOW())
+                    ON CONFLICT (endpoint_id, provider_event_id) DO NOTHING
+                    RETURNING id
+                    """,
+                    (endpoint_id, provider_event_id, raw_body, headers_json),
                 )
-                VALUES (%s, %s, %s, %s::jsonb, 'pending', NOW())
-                ON CONFLICT (endpoint_id, provider_event_id) DO NOTHING
-                """,
-                (endpoint_id, provider_event_id, raw_body, headers_json),
+            ).fetchone()
+
+        if inserted is not None:
+            await incr_stat_async(redis_client, "accepted")
+            await log_activity_async(
+                redis_client, "ok", f"Accepted {provider_event_id} (cache {cache_status})"
+            )
+        else:
+            await incr_stat_async(redis_client, "duplicate")
+            await log_activity_async(
+                redis_client, "ok", f"Duplicate {provider_event_id}"
             )
 
     return {"status": "ok"}
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
-async def dashboard():
-    counts = {"pending": 0, "queued": 0, "delivered": 0, "dead": 0}
-    async with await psycopg.AsyncConnection.connect(DATABASE_URL) as conn:
-        for status_val, cnt in await (
-            await conn.execute("SELECT status, COUNT(*) FROM events GROUP BY status")
-        ).fetchall():
-            if status_val in counts:
-                counts[status_val] = cnt
+async def dashboard(demo: str | None = None, msg: str | None = None, error: str | None = None):
+    counts, rows, db_source = await read_dashboard_data()
 
-        rows = await (
-            await conn.execute(
-                """
-                SELECT id, provider_event_id, raw_body, status, attempts, created_at
-                FROM events
-                ORDER BY id DESC
-                LIMIT 50
-                """
-            )
-        ).fetchall()
+    mock_data, _ = await asyncio.to_thread(call_mock, "/mode")
+    mock_mode = mock_data.get("mode", "unknown") if mock_data else "unreachable"
 
-    stats_html = "".join(
-        f"<span>{html.escape(k)}: {v}</span>" for k, v in counts.items()
+    redis_up = False
+    stats: dict[str, int] = {
+        k: 0
+        for k in (
+            "accepted",
+            "duplicate",
+            "bad_signature",
+            "rate_limited",
+            "cache_hit",
+            "cache_miss",
+        )
+    }
+    rl_used: int | str = "-"
+    now = int(time.time())
+    rl_reset = RATE_WINDOW - (now % RATE_WINDOW) if RATE_WINDOW > 0 else 0
+    activity_entries: list[dict] = []
+
+    if redis_client is not None:
+        try:
+            await redis_client.ping()
+            redis_up = True
+            raw_stats = await redis_client.hgetall("stats")
+            for k in stats:
+                if k in raw_stats:
+                    stats[k] = int(raw_stats[k])
+            if RATE_WINDOW > 0:
+                rl_val = await redis_client.get(f"ratelimit:1:{now // RATE_WINDOW}")
+                rl_used = int(rl_val) if rl_val else 0
+            raw_logs = await redis_client.lrange("activity_log", 0, 29)
+            for item in raw_logs:
+                try:
+                    activity_entries.append(json.loads(item))
+                except Exception:
+                    pass
+        except Exception:
+            redis_up = False
+
+    redis_banner = (
+        f"<span class='msg'>Redis: up</span> | Served by: <code>{html.escape(HOSTNAME)}</code> | Reads from: <strong>{html.escape(db_source)}</strong>"
+        if redis_up
+        else f"<span class='err'>Redis: down — Cache and rate limit bypassed (fail open)</span> | Served by: <code>{html.escape(HOSTNAME)}</code> | Reads from: <strong>{html.escape(db_source)}</strong>"
     )
+    flow_html = (
+        "<div class='flow'>"
+        "<div class='box'>Sender</div><span>&rarr;</span>"
+        "<div class='box'>API</div><span>&rarr;</span>"
+        f"<div class='box'>PostgreSQL<br><small>pending: {counts['pending']}</small></div><span>&rarr;</span>"
+        "<div class='box'>Publisher</div><span>&rarr;</span>"
+        f"<div class='box'>RabbitMQ<br><small>queued: {counts['queued']}</small></div><span>&rarr;</span>"
+        "<div class='box'>Worker</div><span>&rarr;</span>"
+        f"<div class='box'>Merchant ({html.escape(str(mock_mode))})<br><small>delivered: {counts['delivered']}</small></div>"
+        f"<div class='box red' style='margin-left:8px'>Dead<br><small>{counts['dead']}</small></div>"
+        "</div>"
+        f"<p>{redis_banner}</p>"
+    )
+
+    notices = ""
+    if demo:
+        notices += f"<p class='msg'>Demo response codes: {html.escape(demo)}</p>"
+    if msg:
+        notices += f"<p class='msg'>{html.escape(msg)}</p>"
+    if error:
+        notices += f"<p class='err'>{html.escape(error)}</p>"
+
+    demo_buttons = (
+        "<form method='post' action='/dashboard/demo/one' style='display:inline'><button type='submit'>Send 1</button></form>"
+        "<form method='post' action='/dashboard/demo/duplicate' style='display:inline'><button type='submit'>Send duplicate</button></form>"
+        "<form method='post' action='/dashboard/demo/bad_sig' style='display:inline'><button type='submit'>Send bad signature</button></form>"
+        "<form method='post' action='/dashboard/demo/burst30' style='display:inline'><button type='submit'>Send burst of 30</button></form>"
+    )
+    mock_buttons = "".join(
+        f"<form method='post' action='/simulator/mode/{m}?next=/dashboard' style='display:inline'>"
+        f"<button type='submit'>Mock {m}</button></form>"
+        for m in ("up", "down", "slow")
+    )
+    clear_button = (
+        "<form method='post' action='/dashboard/clear' style='display:inline;margin-left:8px' "
+        "onsubmit=\"return confirm('Clear delivered and dead events, stats, and activity log?')\">"
+        "<button type='submit'>Clear finished events</button></form>"
+    )
+
+    stats_panel = (
+        "<div class='panel'><strong>Redis Stats</strong><br>"
+        f"Accepted: {stats['accepted']} | Duplicate: {stats['duplicate']} | "
+        f"Bad sig: {stats['bad_signature']} | Rate limited: {stats['rate_limited']}<br>"
+        f"Cache hit: {stats['cache_hit']} | Cache miss: {stats['cache_miss']}"
+        "</div>"
+    )
+    rl_panel = (
+        "<div class='panel'><strong>Rate Limit (endpoint 1)</strong><br>"
+        f"Window usage: {rl_used} / {RATE_LIMIT} | "
+        f"Resets in: {rl_reset}s | Total blocked: {stats['rate_limited']}"
+        "</div>"
+    )
+
+    log_rows = "".join(
+        f"<tr class='{html.escape(e.get('level', '')) if e.get('level') in ('red', 'amber') else ''}'>"
+        f"<td>{html.escape(str(e.get('time', '')))}</td>"
+        f"<td>{html.escape(str(e.get('host', '')))}</td>"
+        f"<td>{html.escape(str(e.get('msg', '')))}</td>"
+        "</tr>"
+        for e in activity_entries
+    )
+    log_html = (
+        "<h3>Activity Log (last 30)</h3>"
+        "<table><thead><tr><th>Time</th><th>Host</th><th>Message</th></tr></thead>"
+        f"<tbody>{log_rows}</tbody></table>"
+    )
+
     rows_html = "".join(
         "<tr>"
         f"<td>{eid}</td>"
@@ -232,7 +442,12 @@ async def dashboard():
     )
     body = (
         f"<h1>Dashboard</h1>"
-        f"<p class='stats'>{stats_html}</p>"
+        f"{flow_html}"
+        f"{notices}"
+        f"<div>{demo_buttons}{mock_buttons}{clear_button}</div>"
+        f"<div class='grid'>{stats_panel}{rl_panel}</div>"
+        f"{log_html}"
+        f"<h3>Latest 50 Events</h3>"
         f"<table><thead><tr>"
         f"<th>ID</th><th>Provider Event ID</th><th>Type</th>"
         f"<th>Status</th><th>Attempts</th><th>Created</th><th></th>"
@@ -243,17 +458,15 @@ async def dashboard():
 
 @app.get("/events/{event_id}", response_class=HTMLResponse)
 async def event_detail(event_id: int):
-    async with await psycopg.AsyncConnection.connect(DATABASE_URL) as conn:
-        row = await (
-            await conn.execute(
-                """
-                SELECT id, provider_event_id, raw_body, headers, status, attempts, last_error, next_attempt_at
-                FROM events
-                WHERE id = %s
-                """,
-                (event_id,),
-            )
-        ).fetchone()
+    row, _ = await fetch_read_query(
+        """
+        SELECT id, provider_event_id, raw_body, headers, status, attempts, last_error, next_attempt_at
+        FROM events
+        WHERE id = %s
+        """,
+        (event_id,),
+        fetch_one=True,
+    )
     if row is None:
         raise HTTPException(status_code=404, detail="Event not found")
 
@@ -306,6 +519,7 @@ async def replay_event(event_id: int):
                 )
             ).fetchone()
             if row is not None:
+                await log_activity_async(redis_client, "ok", f"Event {event_id} replayed")
                 return RedirectResponse(url=f"/events/{event_id}", status_code=303)
             exists = await (
                 await conn.execute("SELECT 1 FROM events WHERE id = %s", (event_id,))
@@ -321,34 +535,29 @@ async def api_list_events(
     status: str | None = None,
     limit: int = Query(default=50, ge=1, le=100),
 ):
-    async with await psycopg.AsyncConnection.connect(DATABASE_URL) as conn:
-        if status:
-            rows = await (
-                await conn.execute(
-                    """
-                    SELECT id, endpoint_id, provider_event_id, raw_body, status,
-                           attempts, next_attempt_at, last_error, created_at, updated_at
-                    FROM events
-                    WHERE status = %s
-                    ORDER BY id DESC
-                    LIMIT %s
-                    """,
-                    (status, limit),
-                )
-            ).fetchall()
-        else:
-            rows = await (
-                await conn.execute(
-                    """
-                    SELECT id, endpoint_id, provider_event_id, raw_body, status,
-                           attempts, next_attempt_at, last_error, created_at, updated_at
-                    FROM events
-                    ORDER BY id DESC
-                    LIMIT %s
-                    """,
-                    (limit,),
-                )
-            ).fetchall()
+    if status:
+        rows, _ = await fetch_read_query(
+            """
+            SELECT id, endpoint_id, provider_event_id, raw_body, status,
+                   attempts, next_attempt_at, last_error, created_at, updated_at
+            FROM events
+            WHERE status = %s
+            ORDER BY id DESC
+            LIMIT %s
+            """,
+            (status, limit),
+        )
+    else:
+        rows, _ = await fetch_read_query(
+            """
+            SELECT id, endpoint_id, provider_event_id, raw_body, status,
+                   attempts, next_attempt_at, last_error, created_at, updated_at
+            FROM events
+            ORDER BY id DESC
+            LIMIT %s
+            """,
+            (limit,),
+        )
 
     return [
         {
@@ -369,18 +578,16 @@ async def api_list_events(
 
 @app.get("/api/events/{event_id}")
 async def api_event_detail(event_id: int):
-    async with await psycopg.AsyncConnection.connect(DATABASE_URL) as conn:
-        row = await (
-            await conn.execute(
-                """
-                SELECT id, endpoint_id, provider_event_id, raw_body, headers, status,
-                       attempts, next_attempt_at, last_error, created_at, updated_at
-                FROM events
-                WHERE id = %s
-                """,
-                (event_id,),
-            )
-        ).fetchone()
+    row, _ = await fetch_read_query(
+        """
+        SELECT id, endpoint_id, provider_event_id, raw_body, headers, status,
+               attempts, next_attempt_at, last_error, created_at, updated_at
+        FROM events
+        WHERE id = %s
+        """,
+        (event_id,),
+        fetch_one=True,
+    )
     if row is None:
         raise HTTPException(status_code=404, detail="Event not found")
 
@@ -435,21 +642,26 @@ async def simulator(msg: str | None = None, error: str | None = None):
 
 
 @app.post("/simulator/mode/{new_mode}")
-async def simulator_set_mode(new_mode: Literal["up", "down", "slow"]):
+async def simulator_set_mode(
+    new_mode: Literal["up", "down", "slow"],
+    next: str = "/simulator",
+):
+    target = next if next in ("/dashboard", "/simulator") else "/simulator"
     _, mock_err = await asyncio.to_thread(call_mock, f"/mode/{new_mode}", "POST")
     if mock_err:
         q = urllib.parse.urlencode({"error": mock_err})
-        return RedirectResponse(url=f"/simulator?{q}", status_code=303)
+        return RedirectResponse(url=f"{target}?{q}", status_code=303)
     q = urllib.parse.urlencode({"msg": f"Mock mode set to {new_mode}"})
-    return RedirectResponse(url=f"/simulator?{q}", status_code=303)
+    return RedirectResponse(url=f"{target}?{q}", status_code=303)
 
 
 def send_signed_webhook_http(body: bytes, headers: dict[str, str]) -> int:
+    req_headers = {**headers, "Connection": "close"}
     req = urllib.request.Request(
-        f"{API_SELF_URL}/webhooks/1",
+        f"{SELF_URL}/webhooks/1",
         data=body,
         method="POST",
-        headers=headers,
+        headers=req_headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -469,3 +681,52 @@ async def simulator_send():
 
     q = urllib.parse.urlencode({"msg": f"Sent {event_id} (HTTP {status_code})"})
     return RedirectResponse(url=f"/simulator?{q}", status_code=303)
+
+
+def _run_demo_batch(action: Literal["one", "duplicate", "bad_sig", "burst30"]) -> Counter:
+    codes: Counter = Counter()
+    if action == "one":
+        _, body, headers = build_signed_event()
+        codes[send_signed_webhook_http(body, headers)] += 1
+    elif action == "duplicate":
+        eid, body, headers = build_signed_event()
+        codes[send_signed_webhook_http(body, headers)] += 1
+        _, body2, headers2 = build_signed_event(event_id=eid)
+        codes[send_signed_webhook_http(body2, headers2)] += 1
+    elif action == "bad_sig":
+        _, body, headers = build_signed_event(bad_signature=True)
+        codes[send_signed_webhook_http(body, headers)] += 1
+    elif action == "burst30":
+        for i in range(30):
+            _, body, headers = build_signed_event(seq=i + 1)
+            codes[send_signed_webhook_http(body, headers)] += 1
+    return codes
+
+
+@app.post("/dashboard/demo/{action}")
+async def dashboard_demo(action: Literal["one", "duplicate", "bad_sig", "burst30"]):
+    try:
+        codes = await asyncio.to_thread(_run_demo_batch, action)
+    except (urllib.error.URLError, OSError) as exc:
+        q = urllib.parse.urlencode({"error": f"Demo request failed: {exc}"})
+        return RedirectResponse(url=f"/dashboard?{q}", status_code=303)
+
+    summary = ", ".join(f"{code}: {cnt}" for code, cnt in sorted(codes.items()))
+    q = urllib.parse.urlencode({"demo": summary})
+    return RedirectResponse(url=f"/dashboard?{q}", status_code=303)
+
+
+@app.post("/dashboard/clear")
+async def dashboard_clear():
+    async with await psycopg.AsyncConnection.connect(DATABASE_URL) as conn:
+        async with conn.transaction():
+            await conn.execute("DELETE FROM events WHERE status IN ('delivered', 'dead')")
+
+    if redis_client is not None:
+        try:
+            await redis_client.delete("stats", "activity_log")
+        except Exception:
+            pass
+
+    q = urllib.parse.urlencode({"msg": "Cleared finished events, stats, and activity log"})
+    return RedirectResponse(url=f"/dashboard?{q}", status_code=303)

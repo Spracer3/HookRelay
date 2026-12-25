@@ -67,3 +67,21 @@
 4. Fixed-window atomic Redis rate limiting on `POST /webhooks/{id}` per endpoint, counted only after valid signature, using `RATE_LIMIT` (default 20) and `RATE_WINDOW` (default 10s); returns `429` with `Retry-After` when exceeded.
 5. Both endpoint cache and rate limiter fail open with short Redis timeouts when Redis is down.
 6. `.github/workflows/ci.yml` byte-compiles Python files and runs `docker compose build` on push and pull request.
+
+## Part 4B (Implemented)
+1. `/dashboard` flow strip (`Sender -> API -> PostgreSQL -> Publisher -> RabbitMQ -> Worker -> Merchant` + `Dead`) with live counts, mock mode, and Redis up/down banner (`Cache and rate limit bypassed (fail open)` when down).
+2. Shared Redis stats (`stats` hash: `accepted`, `duplicate`, `bad_signature`, `rate_limited`, `cache_hit`, `cache_miss`) across `api` and `worker`, failing open.
+3. Rate limit panel showing `used/limit` in current window, seconds to reset, and total blocked.
+4. Redis activity log (`activity_log` list, last 30 entries with time, container hostname, message) highlighting 429/dead in red and retries in amber.
+5. Demo buttons on `/dashboard` (`Send 1`, `Send duplicate`, `Send bad signature`, `Send burst of 30`) posting over HTTP to `/webhooks/1` with response code counts, plus mock `up`/`down`/`slow` buttons.
+6. `Clear finished events` button (with confirm) deleting only `delivered` and `dead` events and resetting Redis `stats` and `activity_log`.
+7. Keeps 3s auto-refresh and latest 50 events table.
+
+## Part 5 (Implemented)
+1. `kind.yaml`: maps host `8000` -> NodePort `30080` (`api`) and host `9000` -> NodePort `30090` (`mock`).
+2. `k8s/` manifests (`config.yaml`, `postgres.yaml`, `infra.yaml`, `app.yaml`): `api` (2 replicas, `/health` readiness/liveness probes), `worker` (3), `publisher` (1), `mock` (1), `redis` (1), `rabbitmq` StatefulSet with PVC, `postgres` primary StatefulSet with PVC, `postgres-replica` Deployment, Services, ConfigMap, and Secret (`hookrelay:local`, `IfNotPresent`, `app=<name>` labels).
+3. Streaming replication: primary init script creates `replicator` user and `pg_hba.conf` entry; `postgres-replica` initializes via `pg_basebackup -R` as `postgres` with `0700` permissions when empty.
+4. Optional `DATABASE_READ_URL`: `/dashboard`, `/events/{id}`, and `/api/events*` read from replica with automatic fallback to primary on error or missing row; dashboard displays which DB served reads.
+5. Safe concurrent startup: `db.init_db()` uses Postgres advisory lock; `api` retries DB init on startup until Postgres is ready.
+6. `api` sets `X-Served-By: <hostname>` response header and displays it on `/dashboard`; demo buttons use `SELF_URL` (`http://api:8000` in k8s, `http://localhost:8000` default) with fresh TCP connections per request.
+7. CI `k8s` job creates a temporary kind cluster from `kind.yaml`, builds/loads `hookrelay:local`, applies `k8s/`, waits for all rollouts, and prints pods/logs on failure.

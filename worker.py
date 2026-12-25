@@ -8,7 +8,14 @@ import pika
 import pika.exceptions
 import psycopg
 
-from db import DATABASE_URL, ENDPOINT_CACHE_TTL, get_sync_redis, init_db
+from db import (
+    DATABASE_URL,
+    ENDPOINT_CACHE_TTL,
+    get_sync_redis,
+    incr_stat_sync,
+    init_db,
+    log_activity_sync,
+)
 
 RABBITMQ_URL = os.environ.get(
     "RABBITMQ_URL",
@@ -75,7 +82,9 @@ def get_endpoint_target_url(db_conn, r, endpoint_id: int) -> str | None:
         try:
             cached = r.get(key)
             if cached:
+                incr_stat_sync(r, "cache_hit")
                 return json.loads(cached)["target_url"]
+            incr_stat_sync(r, "cache_miss")
         except Exception:
             pass
 
@@ -133,6 +142,7 @@ def process_message(db_conn, dlq_ch, event_id: int, r=None) -> None:
                 """,
                 (new_attempts, event_id),
             )
+            log_activity_sync(r, "ok", f"Event {event_id} delivered (attempt {new_attempts})")
         elif new_attempts < MAX_ATTEMPTS:
             delay_seconds = 2 * (2 ** (new_attempts - 1))
             db_conn.execute(
@@ -146,6 +156,11 @@ def process_message(db_conn, dlq_ch, event_id: int, r=None) -> None:
                 WHERE id = %s
                 """,
                 (new_attempts, error_msg, delay_seconds, event_id),
+            )
+            log_activity_sync(
+                r,
+                "amber",
+                f"Event {event_id} retry in {delay_seconds}s: {error_msg}",
             )
         else:
             dlq_ch.basic_publish(
@@ -167,6 +182,11 @@ def process_message(db_conn, dlq_ch, event_id: int, r=None) -> None:
                 WHERE id = %s
                 """,
                 (new_attempts, error_msg, event_id),
+            )
+            log_activity_sync(
+                r,
+                "red",
+                f"Event {event_id} dead after {new_attempts} attempts: {error_msg}",
             )
 
 

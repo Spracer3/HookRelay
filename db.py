@@ -1,4 +1,7 @@
+import json
 import os
+import socket
+import time
 import psycopg
 import redis
 import redis.asyncio
@@ -7,9 +10,11 @@ DATABASE_URL = os.environ.get(
     "DATABASE_URL",
     "postgresql://hookrelay:hookrelay@postgres:5432/hookrelay",
 )
+DATABASE_READ_URL = os.environ.get("DATABASE_READ_URL") or DATABASE_URL
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
 REDIS_TIMEOUT = 0.5
 ENDPOINT_CACHE_TTL = 60
+HOSTNAME = socket.gethostname()
 SEED_TARGET_URL = os.environ.get("SEED_TARGET_URL", "http://mock:9000/hook")
 SEED_SECRET = os.environ.get("SEED_SECRET", "whsec_test")
 
@@ -58,6 +63,57 @@ def get_async_redis() -> redis.asyncio.Redis:
         socket_timeout=REDIS_TIMEOUT,
         decode_responses=True,
     )
+
+
+def _make_activity_entry(level: str, message: str) -> str:
+    return json.dumps({
+        "time": time.strftime("%H:%M:%S", time.gmtime()),
+        "host": HOSTNAME,
+        "level": level,
+        "msg": message,
+    })
+
+
+def incr_stat_sync(r, name: str) -> None:
+    if r is None:
+        return
+    try:
+        r.hincrby("stats", name, 1)
+    except Exception:
+        pass
+
+
+def log_activity_sync(r, level: str, message: str) -> None:
+    if r is None:
+        return
+    try:
+        pipe = r.pipeline()
+        pipe.lpush("activity_log", _make_activity_entry(level, message))
+        pipe.ltrim("activity_log", 0, 29)
+        pipe.execute()
+    except Exception:
+        pass
+
+
+async def incr_stat_async(r, name: str) -> None:
+    if r is None:
+        return
+    try:
+        await r.hincrby("stats", name, 1)
+    except Exception:
+        pass
+
+
+async def log_activity_async(r, level: str, message: str) -> None:
+    if r is None:
+        return
+    try:
+        pipe = r.pipeline()
+        pipe.lpush("activity_log", _make_activity_entry(level, message))
+        pipe.ltrim("activity_log", 0, 29)
+        await pipe.execute()
+    except Exception:
+        pass
 
 
 def init_db() -> None:

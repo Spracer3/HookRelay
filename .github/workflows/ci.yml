@@ -16,3 +16,37 @@ jobs:
         run: python -m py_compile db.py api.py publisher.py worker.py mock.py send.py
       - name: Build Docker Compose images
         run: docker compose build
+
+  k8s:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build -t hookrelay:local .
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: hookrelay
+          config: kind.yaml
+      - name: Load image into kind
+        run: kind load docker-image hookrelay:local --name hookrelay
+      - name: Apply Kubernetes manifests
+        run: kubectl apply -f k8s/
+      - name: Wait for rollouts
+        run: |
+          kubectl rollout status statefulset/postgres --timeout=180s
+          kubectl rollout status statefulset/rabbitmq --timeout=180s
+          kubectl rollout status deployment/redis --timeout=120s
+          kubectl rollout status deployment/postgres-replica --timeout=180s
+          kubectl rollout status deployment/mock --timeout=120s
+          kubectl rollout status deployment/api --timeout=180s
+          kubectl rollout status deployment/publisher --timeout=120s
+          kubectl rollout status deployment/worker --timeout=120s
+      - name: Print pods and logs on failure
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide
+          for p in $(kubectl get pods -o name); do
+            echo "=== $p ==="
+            kubectl logs "$p" --all-containers --tail=50 || true
+          done
