@@ -134,8 +134,22 @@ async def health():
     return {"status": "ok"}
 
 
+async def get_read_db_mode() -> str:
+    if redis_client is not None:
+        try:
+            val = await redis_client.get("read_db_mode")
+            if val in ("primary", "replica"):
+                return val
+        except Exception:
+            pass
+    return "replica"
+
+
 async def fetch_read_query(query: str, params: tuple = (), fetch_one: bool = False):
-    if DATABASE_READ_URL != DATABASE_URL:
+    use_replica = (
+        DATABASE_READ_URL != DATABASE_URL and await get_read_db_mode() == "replica"
+    )
+    if use_replica:
         try:
             async with await psycopg.AsyncConnection.connect(
                 DATABASE_READ_URL, connect_timeout=2
@@ -157,9 +171,12 @@ async def fetch_read_query(query: str, params: tuple = (), fetch_one: bool = Fal
 
 async def read_dashboard_data():
     counts = {"pending": 0, "queued": 0, "delivered": 0, "dead": 0}
+    use_replica = (
+        DATABASE_READ_URL != DATABASE_URL and await get_read_db_mode() == "replica"
+    )
     urls = (
         [(DATABASE_READ_URL, "replica"), (DATABASE_URL, "primary")]
-        if DATABASE_READ_URL != DATABASE_URL
+        if use_replica
         else [(DATABASE_URL, "primary")]
     )
     last_exc = None
@@ -399,6 +416,11 @@ async def dashboard(demo: str | None = None, msg: str | None = None, error: str 
         "onsubmit=\"return confirm('Clear delivered and dead events, stats, and activity log?')\">"
         "<button type='submit'>Clear finished events</button></form>"
     )
+    next_db = "primary" if db_source == "replica" else "replica"
+    db_toggle = (
+        f"<form method='post' action='/dashboard/read-db/{next_db}' style='display:inline;margin-left:8px'>"
+        f"<button type='submit'>Switch reads to {next_db}</button></form>"
+    )
 
     stats_panel = (
         "<div class='panel'><strong>Redis Stats</strong><br>"
@@ -444,7 +466,7 @@ async def dashboard(demo: str | None = None, msg: str | None = None, error: str 
         f"<h1>Dashboard</h1>"
         f"{flow_html}"
         f"{notices}"
-        f"<div>{demo_buttons}{mock_buttons}{clear_button}</div>"
+        f"<div>{demo_buttons}{mock_buttons}{db_toggle}{clear_button}</div>"
         f"<div class='grid'>{stats_panel}{rl_panel}</div>"
         f"{log_html}"
         f"<h3>Latest 50 Events</h3>"
@@ -729,4 +751,15 @@ async def dashboard_clear():
             pass
 
     q = urllib.parse.urlencode({"msg": "Cleared finished events, stats, and activity log"})
+    return RedirectResponse(url=f"/dashboard?{q}", status_code=303)
+
+
+@app.post("/dashboard/read-db/{target}")
+async def dashboard_read_db(target: Literal["primary", "replica"]):
+    if redis_client is not None:
+        try:
+            await redis_client.set("read_db_mode", target)
+        except Exception:
+            pass
+    q = urllib.parse.urlencode({"msg": f"Reads switched to {target}"})
     return RedirectResponse(url=f"/dashboard?{q}", status_code=303)
