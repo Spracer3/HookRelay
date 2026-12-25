@@ -22,6 +22,11 @@ async def hook(request: Request):
     return {"status": "ok"}
 
 
+@app.get("/mode")
+async def get_mode():
+    return {"mode": mode}
+
+
 @app.post("/mode/{new_mode}")
 async def set_mode(new_mode: Literal["up", "down", "slow"]):
     global mode

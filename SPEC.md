@@ -51,3 +51,11 @@
    - `GET /received`: event id -> times received.
 4. Startup sets endpoint `1` `target_url` to `http://mock:9000/hook` even if row already exists.
 5. `worker` and `mock` added to `docker-compose.yml`.
+
+## Part 3 (Implemented)
+1. `GET /dashboard`: server-rendered HTML with status counts, latest 50 events (`id`, `provider_event_id`, event type, `status`, `attempts`, `created_at`, link to detail), and 3s auto-refresh.
+2. `GET /events/{id}`: payload, headers, `status`, `attempts`, `last_error`, `next_attempt_at` (404 if missing), and Replay button only when `dead` or `delivered`.
+3. `POST /events/{id}/replay`: atomically resets `dead`/`delivered` event to `pending` (`attempts = 0`, `next_attempt_at = NOW()`, `last_error = NULL`) and 303s to `/events/{id}` (409 otherwise, 404 if missing).
+4. `GET /api/events?status=&limit=` (default 50, max 100) and `GET /api/events/{id}` JSON endpoints.
+5. `GET /simulator` (plus `POST /simulator/mode/{up|down|slow}` and `POST /simulator/send`): shows mock mode via `GET /mode` on `mock` (or unreachable state), mode buttons, and signed test event sender reusing `send.py`.
+6. Nav links across pages and `MOCK_URL` added to `docker-compose.yml`.

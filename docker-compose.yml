@@ -36,6 +36,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql://hookrelay:hookrelay@postgres:5432/hookrelay}
       SEED_TARGET_URL: http://mock:9000/hook
       SEED_SECRET: ${SEED_SECRET:-whsec_test}
+      MOCK_URL: http://mock:9000
     depends_on:
       postgres:
         condition: service_healthy
