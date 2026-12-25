@@ -5,7 +5,7 @@ DATABASE_URL = os.environ.get(
     "DATABASE_URL",
     "postgresql://hookrelay:hookrelay@postgres:5432/hookrelay",
 )
-SEED_TARGET_URL = os.environ.get("SEED_TARGET_URL", "http://mock:8001/webhook")
+SEED_TARGET_URL = os.environ.get("SEED_TARGET_URL", "http://mock:9000/hook")
 SEED_SECRET = os.environ.get("SEED_SECRET", "whsec_test")
 
 SCHEMA_SQL = """
@@ -47,7 +47,7 @@ def init_db() -> None:
                 """
                 INSERT INTO endpoints (id, target_url, secret)
                 VALUES (1, %s, %s)
-                ON CONFLICT (id) DO NOTHING
+                ON CONFLICT (id) DO UPDATE SET target_url = EXCLUDED.target_url
                 """,
                 (SEED_TARGET_URL, SEED_SECRET),
             )

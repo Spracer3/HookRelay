@@ -5,4 +5,4 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY db.py api.py publisher.py send.py ./
+COPY db.py api.py publisher.py worker.py mock.py send.py ./

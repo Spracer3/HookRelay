@@ -11,7 +11,7 @@
 - Flow: `sender -> api -> Postgres -> publisher -> RabbitMQ -> worker -> mock`.
 - Later parts: retries + dead-letter queue, UI (`/dashboard`, `/events/{id}`, `/simulator`), Redis cache + rate limit, CI, Kubernetes, read replica, load and failure tests.
 
-## Part 1
+## Part 1 (Done)
 1. Tables:
    - `endpoints(id, target_url, secret)`
    - `events(id, endpoint_id, provider_event_id, raw_body bytes, headers, status pending|queued|delivered|dead, attempts, next_attempt_at, last_error, created_at, updated_at)`
@@ -36,3 +36,18 @@
 5. `docker-compose.yml`:
    - Services: `api` (port `8000`), `publisher`, `postgres` (user and db `"hookrelay"`), `rabbitmq` (management image, port `15672`, fixed hostname, volume).
    - Healthchecks, `.env.example`, `.gitignore`.
+
+## Part 2 (Implemented)
+1. `worker` process:
+   - Consumes durable queue `"events"`, prefetch `1`, manual ack.
+   - Per message, in one DB transaction: `SELECT ... FOR UPDATE`, skip+ack if missing or `status != 'queued'`, POST `raw_body` unchanged to `target_url` forwarding `Content-Type`, `X-Razorpay-Signature`, and `x-razorpay-event-id` with `5s` timeout, increment `attempts`.
+   - `2xx`: `status = 'delivered'`, clear `last_error`.
+   - Failure (`non-2xx`, timeout, connection error): save `last_error`; if `attempts < 5`, set `status = 'pending'` and `next_attempt_at = now + 2 * 2^(attempts - 1)` seconds (`2, 4, 8, 16`); if `attempts = 5`, publish event id (persistent, publisher confirm) to durable queue `"events.dead"` and set `status = 'dead'`.
+   - Commit, then ack. Reconnects on RabbitMQ or Postgres restart.
+2. `publisher` selects `pending` rows with `next_attempt_at` due or `NULL`.
+3. `mock` process (FastAPI, port `9000` published to host):
+   - `POST /hook`: record event id, then `up` -> `200`, `down` -> `500`, `slow` -> `await asyncio.sleep(10)` then `200`.
+   - `POST /mode/{up|down|slow}`, default `up`.
+   - `GET /received`: event id -> times received.
+4. Startup sets endpoint `1` `target_url` to `http://mock:9000/hook` even if row already exists.
+5. `worker` and `mock` added to `docker-compose.yml`.

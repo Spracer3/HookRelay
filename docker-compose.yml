@@ -34,7 +34,7 @@ services:
       - "8000:8000"
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://hookrelay:hookrelay@postgres:5432/hookrelay}
-      SEED_TARGET_URL: ${SEED_TARGET_URL:-http://mock:8001/webhook}
+      SEED_TARGET_URL: http://mock:9000/hook
       SEED_SECRET: ${SEED_SECRET:-whsec_test}
     depends_on:
       postgres:
@@ -51,8 +51,32 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://hookrelay:hookrelay@postgres:5432/hookrelay}
       RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672/%2F}
-      SEED_TARGET_URL: ${SEED_TARGET_URL:-http://mock:8001/webhook}
+      SEED_TARGET_URL: http://mock:9000/hook
       SEED_SECRET: ${SEED_SECRET:-whsec_test}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  mock:
+    build: .
+    command: uvicorn mock:app --host 0.0.0.0 --port 9000
+    ports:
+      - "9000:9000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 9000), 2); s.close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    build: .
+    command: python worker.py
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://hookrelay:hookrelay@postgres:5432/hookrelay}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672/%2F}
     depends_on:
       postgres:
         condition: service_healthy

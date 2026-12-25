@@ -58,7 +58,7 @@ def run() -> None:
                     """
                     SELECT id
                     FROM events
-                    WHERE status = 'pending' AND next_attempt_at <= NOW()
+                    WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
                     ORDER BY id
                     LIMIT %s
                     FOR UPDATE SKIP LOCKED
